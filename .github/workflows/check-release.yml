@@ -2,88 +2,65 @@ name: Check for new release
 
 on:
   schedule:
-     - cron: "0 */2 * * *" # Every 2 hours
+    - cron: "0 */2 * * *"
   workflow_dispatch:
 
 permissions:
-  actions: write
+  contents: read
+
+concurrency:
+  group: controld-sync
+  cancel-in-progress: false
 
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Get latest release tag
-        id: release
+      - name: Compute upstream content hash
+        id: files
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp)
+          trap 'rm -f "$tmp"' EXIT
+          count=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            [[ -z "$line" || "$line" == \#* ]] && continue
+            curl -fsSL --retry 3 "$line" | sha256sum >> "$tmp"
+            count=$((count + 1))
+          done < lists.txt
+          test "$count" -gt 0
+          echo "hash=$(sha256sum "$tmp" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Check verified sync cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .verified-sync
+          key: hagezi-verified-v2-${{ steps.files.outputs.hash }}
+      - name: Synchronize and wait for result
+        if: steps.cache.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-
-          TAG=$(curl -fsSL \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/hagezi/dns-blocklists/releases/latest \
-            | jq -er '.tag_name')
-
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-    
-      - name: Restore cached release tag
-        id: tag-cache
-        uses: actions/cache@v4
+          # Run directly here so success is tied to the actual sync rather than dispatch.
+          echo "Upstream changed; running sync in this workflow."
+      - uses: actions/setup-go@v5
+        if: steps.cache.outputs.cache-hit != 'true'
         with:
-          path: .last-release-tag
-          key: hagezi-release-${{ steps.release.outputs.tag }}
-
-      - name: Compute files hash
-        id: files
-        if: steps.tag-cache.outputs.cache-hit != 'true'
+          go-version: stable
+          cache: true
+      - name: Sync and verify
+        if: steps.cache.outputs.cache-hit != 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TOKEN: ${{ secrets.TOKEN }}
+          PROFILE: ${{ secrets.PROFILE }}
         run: |
-          COMBINED=""
-          FETCHED=0
-          TOTAL=0
-          while IFS= read -r line; do
-            [[ -z "$line" || "$line" == \#* ]] && continue
-            TOTAL=$((TOTAL + 1))
-            API_URL=$(echo "$line" | sed 's|https://raw.githubusercontent.com/\([^/]*\)/\([^/]*\)/[^/]*/\(.*\)|https://api.github.com/repos/\1/\2/contents/\3|')
-            SHA=$(curl -s -H "Authorization: Bearer $GH_TOKEN" "$API_URL" | jq -r '.sha // empty')
-            if [ -n "$SHA" ]; then
-              COMBINED="${COMBINED}${SHA}"
-              FETCHED=$((FETCHED + 1))
-            else
-              echo "Warning: could not fetch SHA for: $line"
-            fi
-          done < lists.txt
-          if [ "$FETCHED" -eq 0 ]; then
-            echo "Error: failed to fetch any file SHA — forcing sync as fallback"
-            echo "hash=fallback-$(date +%s)" >> "$GITHUB_OUTPUT"
-          else
-            HASH=$(echo -n "$COMBINED" | sha256sum | cut -d' ' -f1)
-            echo "hash=$HASH" >> "$GITHUB_OUTPUT"
-            echo "Fetched $FETCHED/$TOTAL SHAs — files hash: $HASH"
-          fi
-
-      - name: Restore cached files hash
-        id: files-cache
-        if: steps.tag-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v4
+          go build -o ctrld-hagezi-sync main.go
+          ./ctrld-hagezi-sync
+          echo "${{ steps.files.outputs.hash }}" > .verified-sync
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
         with:
-          path: .last-files-hash
-          key: hagezi-files-${{ steps.files.outputs.hash }}
-
-      - name: Save state
-        if: steps.tag-cache.outputs.cache-hit != 'true'
-        run: |
-          echo "${{ steps.release.outputs.tag }}" > .last-release-tag
-          echo "${{ steps.files.outputs.hash }}" > .last-files-hash
-
-      - name: Trigger sync workflow
-        if: steps.tag-cache.outputs.cache-hit != 'true' && steps.files-cache.outputs.cache-hit != 'true'
-        run: |
-          echo "New release ${{ steps.release.outputs.tag }} with changed files detected, triggering sync"
-          gh workflow run sync.yml
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          path: .verified-sync
+          key: hagezi-verified-v2-${{ steps.files.outputs.hash }}
