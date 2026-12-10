@@ -76,12 +76,14 @@ type APIGroup struct {
 }
 
 type APIGroupsResponse struct {
+	Success bool `json:"success"`
 	Body struct {
 		Groups []APIGroup `json:"groups"`
 	} `json:"body"`
 }
 
 type APIRulesResponse struct {
+	Success bool `json:"success"`
 	Body struct {
 		Rules []Rule `json:"rules"`
 	} `json:"body"`
@@ -153,6 +155,14 @@ func retryRequest(requestFunc func() (*http.Response, error)) (*http.Response, e
 	}
 
 	return nil, lastErr
+}
+
+func checkMutation(resp *http.Response) error {
+	defer resp.Body.Close()
+	var result struct { Success bool `json:"success"` }
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil { return err }
+	if !result.Success { return fmt.Errorf("Control D API reported failure") }
+	return nil
 }
 
 // API GET request
@@ -250,6 +260,8 @@ func ghGet(url string) (FolderData, error) {
 		return FolderData{}, err
 	}
 
+	if strings.TrimSpace(data.Group.Group) == "" || len(data.Rules) == 0 { return FolderData{}, fmt.Errorf("empty upstream folder or rules") }
+	for _, rule := range data.Rules { if strings.TrimSpace(rule.PK) == "" { return FolderData{}, fmt.Errorf("empty upstream hostname") } }
 	// Write to cache with write lock
 	cacheMutex.Lock()
 	cache[url] = data
@@ -291,6 +303,7 @@ func listExistingFolders(profileID string) (map[string]string, error) {
 		return nil, fmt.Errorf("failed to decode groups response: %w", err)
 	}
 
+	if !apiResp.Success { return nil, fmt.Errorf("groups API returned failure") }
 	folders := make(map[string]string)
 	for _, folder := range apiResp.Body.Groups {
 		pkStr := interfaceToString(folder.PK)
@@ -368,7 +381,8 @@ func fetchFolderData(url string) (FolderData, error) {
 // Delete folder
 func deleteFolder(profileID, name, folderID string) bool {
 	endpoint := fmt.Sprintf("%s/%s/groups/%s", APIBase, profileID, folderID)
-	_, err := apiDelete(endpoint)
+	resp, err := apiDelete(endpoint)
+	if err == nil { err = checkMutation(resp) }
 	if err != nil {
 		log.Printf("Failed to delete folder '%s' (ID %s): %v", name, folderID, err)
 		return false
@@ -387,7 +401,8 @@ func createFolder(profileID, name string, do, status int) (string, error) {
 		"status": strconv.Itoa(status),
 	}
 
-	_, err := apiPost(endpoint, data)
+	resp, err := apiPost(endpoint, data)
+	if err == nil { err = checkMutation(resp) }
 	if err != nil {
 		return "", fmt.Errorf("failed to create folder '%s': %w", name, err)
 	}
@@ -457,7 +472,8 @@ func pushRules(profileID, folderName, folderID string, do, status int, hostnames
 		}
 
 		endpoint := fmt.Sprintf("%s/%s/rules", APIBase, profileID)
-		_, err := apiPostForm(endpoint, data)
+		resp, err := apiPostForm(endpoint, data)
+	if err == nil { err = checkMutation(resp) }
 		if err != nil {
 			log.Printf("Failed to push batch %d for folder '%s': %v", batchNum, folderName, err)
 			continue
@@ -515,6 +531,18 @@ func deleteProfile(profileID string) bool {
 	return true
 }
 
+func readFolderRules(profileID, folderID string) (map[string]bool, error) {
+	resp, err := apiGet(fmt.Sprintf("%s/%s/rules/%s", APIBase, profileID, folderID))
+	if err != nil { return nil, err }
+	defer resp.Body.Close()
+	var data APIRulesResponse
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil { return nil, err }
+	if !data.Success { return nil, fmt.Errorf("rules API reported failure") }
+	out := make(map[string]bool)
+	for _, rule := range data.Body.Rules { out[rule.PK] = true }
+	return out, nil
+}
+
 // Sync profile
 func syncProfile(profileID string) ProfileResult {
 	result := ProfileResult{ProfileID: profileID}
@@ -526,7 +554,7 @@ func syncProfile(profileID string) ProfileResult {
 		folderData, err := fetchFolderData(url)
 		if err != nil {
 			log.Printf("Failed to fetch folder data from %s: %v", url, err)
-			continue
+			return result
 		}
 		folderDataList = append(folderDataList, folderData)
 	}
@@ -536,59 +564,38 @@ func syncProfile(profileID string) ProfileResult {
 		return result
 	}
 
-	// Get existing folders and delete target folders
 	existingFolders, err := listExistingFolders(profileID)
-	if err != nil {
-		log.Printf("Failed to list existing folders: %v", err)
-		return result
-	}
-
-	for _, folderData := range folderDataList {
-		name := strings.TrimSpace(folderData.Group.Group)
-		if folderID, exists := existingFolders[name]; exists {
-			deleteFolder(profileID, name, folderID)
-		}
-	}
-
-	// Get all existing rules AFTER deleting target folders
-	existingRules, err := getAllExistingRules(profileID)
-	if err != nil {
-		log.Printf("Failed to get existing rules: %v", err)
-		return result
-	}
-
-	// Create new folders and push rules
+	if err != nil { log.Printf("Failed to list folders: %v", err); return result }
 	successCount := 0
 	for _, folderData := range folderDataList {
 		name := strings.TrimSpace(folderData.Group.Group)
-		do := folderData.Group.Action.Do
-		status := folderData.Group.Action.Status
-
-		var hostnames []string
+		fr := FolderResult{Name: name}
+		folderID := existingFolders[name]
+		if folderID == "" {
+			folderID, err = createFolder(profileID, name, folderData.Group.Action.Do, folderData.Group.Action.Status)
+			if err != nil { log.Printf("Create failed: %v", err); result.Folders = append(result.Folders, fr); continue }
+		}
+		before, err := readFolderRules(profileID, folderID)
+		if err != nil { log.Printf("Read failed: %v", err); result.Folders = append(result.Folders, fr); continue }
+		allRules, err := getAllExistingRules(profileID)
+		if err != nil { log.Printf("Read failed: %v", err); result.Folders = append(result.Folders, fr); continue }
+		desired := make(map[string]bool)
+		var missing []string
 		for _, rule := range folderData.Rules {
-			if rule.PK != "" {
-				hostnames = append(hostnames, rule.PK)
+			if desired[rule.PK] { continue }
+			desired[rule.PK] = true
+			if !before[rule.PK] && !allRules[rule.PK] { missing = append(missing, rule.PK) }
+		}
+		fr.Rules, fr.Duplicates, fr.Success = pushRules(profileID, name, folderID, folderData.Group.Action.Do, folderData.Group.Action.Status, missing, allRules)
+		if fr.Success {
+			after, readErr := readFolderRules(profileID, folderID)
+			if readErr != nil { fr.Success = false; log.Printf("Verification failed: %v", readErr) } else {
+				for host := range desired { if !after[host] { fr.Success = false; log.Printf("Missing managed rule: %s", host) } }
+				for host := range after { if !desired[host] { log.Printf("Stale managed rule (retained for safety): %s", host); fr.Success = false } }
 			}
 		}
-
-		folderResult := FolderResult{Name: name}
-
-		folderID, err := createFolder(profileID, name, do, status)
-		if err != nil {
-			log.Printf("Failed to create folder '%s': %v", name, err)
-			result.Folders = append(result.Folders, folderResult)
-			continue
-		}
-
-		rulesAdded, duplicates, ok := pushRules(profileID, name, folderID, do, status, hostnames, existingRules)
-		folderResult.Rules = rulesAdded
-		folderResult.Duplicates = duplicates
-		folderResult.Success = ok
-		result.Folders = append(result.Folders, folderResult)
-
-		if ok {
-			successCount++
-		}
+		if fr.Success { successCount++ }
+		result.Folders = append(result.Folders, fr)
 	}
 
 	log.Printf("Sync complete: %d/%d folders processed successfully", successCount, len(folderDataList))
