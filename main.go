@@ -323,18 +323,18 @@ func getAllExistingRules(profileID string) (map[string]bool, error) {
 	endpoint := fmt.Sprintf("%s/%s/rules", APIBase, profileID)
 	resp, err := apiGet(endpoint)
 	if err != nil {
-		log.Printf("Warning: Failed to get root folder rules: %v", err)
+		return nil, fmt.Errorf("failed to get root folder rules: %w", err)
 	} else {
 		defer resp.Body.Close()
 		var apiResp APIRulesResponse
-		if err := json.NewDecoder(resp.Body).Decode(&apiResp); err == nil {
+		if err := json.NewDecoder(resp.Body).Decode(&apiResp); err == nil && apiResp.Success {
 			for _, rule := range apiResp.Body.Rules {
 				if rule.PK != "" {
 					allRules[rule.PK] = true
 				}
 			}
 			log.Printf("Found %d rules in root folder", len(apiResp.Body.Rules))
-		}
+		} else { return nil, fmt.Errorf("invalid root rules response") }
 	}
 
 	// Get all folders
@@ -348,15 +348,13 @@ func getAllExistingRules(profileID string) (map[string]bool, error) {
 		endpoint := fmt.Sprintf("%s/%s/rules/%s", APIBase, profileID, folderID)
 		resp, err := apiGet(endpoint)
 		if err != nil {
-			log.Printf("Warning: Failed to get rules from folder '%s': %v", folderName, err)
-			continue
+			return nil, fmt.Errorf("failed to read folder %s: %w", folderName, err)
 		}
 
 		var apiResp APIRulesResponse
-		if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
-			log.Printf("Warning: Failed to decode rules from folder '%s': %v", folderName, err)
+		if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil || !apiResp.Success {
 			resp.Body.Close()
-			continue
+			return nil, fmt.Errorf("invalid rules response for folder %s", folderName)
 		}
 		resp.Body.Close()
 
