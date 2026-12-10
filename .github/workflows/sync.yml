@@ -3,16 +3,23 @@ name: Sync
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: controld-sync
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version: 'stable'
           cache: true
