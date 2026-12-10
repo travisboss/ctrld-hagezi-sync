@@ -3,6 +3,13 @@ name: Sync
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: controld-sync
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
