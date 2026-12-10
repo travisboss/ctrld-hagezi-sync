@@ -21,8 +21,7 @@ import (
 
 // Constants
 const (
-	APIBase               = "https://api.controld.com/profiles"
-	BatchSize             = 500
+		BatchSize             = 500
 	MaxRetries            = 3
 	RetryDelay            = 1 * time.Second
 	FolderCreationDelay   = 2 * time.Second
@@ -31,6 +30,7 @@ const (
 )
 
 var FolderURLs []string
+var APIBase = "https://api.controld.com/profiles"
 
 func loadFolderURLs(filename string) ([]string, error) {
 	f, err := os.Open(filename)
@@ -63,6 +63,7 @@ type Group struct {
 
 type Rule struct {
 	PK string `json:"PK"`
+	Action *Action `json:"action"`
 }
 
 type FolderData struct {
@@ -262,6 +263,7 @@ func ghGet(url string) (FolderData, error) {
 
 	if strings.TrimSpace(data.Group.Group) == "" || len(data.Rules) == 0 { return FolderData{}, fmt.Errorf("empty upstream folder or rules") }
 	for _, rule := range data.Rules { if strings.TrimSpace(rule.PK) == "" { return FolderData{}, fmt.Errorf("empty upstream hostname") } }
+	if data.Group.Group != "Referral" || data.Group.Action != (Action{Do: 1, Status: 1}) { return FolderData{}, fmt.Errorf("unexpected upstream folder or action") }
 	// Write to cache with write lock
 	cacheMutex.Lock()
 	cache[url] = data
@@ -529,15 +531,15 @@ func deleteProfile(profileID string) bool {
 	return true
 }
 
-func readFolderRules(profileID, folderID string) (map[string]bool, error) {
+func readFolderRules(profileID, folderID string) (map[string]Rule, error) {
 	resp, err := apiGet(fmt.Sprintf("%s/%s/rules/%s", APIBase, profileID, folderID))
 	if err != nil { return nil, err }
 	defer resp.Body.Close()
 	var data APIRulesResponse
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil { return nil, err }
 	if !data.Success { return nil, fmt.Errorf("rules API reported failure") }
-	out := make(map[string]bool)
-	for _, rule := range data.Body.Rules { out[rule.PK] = true }
+	out := make(map[string]Rule)
+	for _, rule := range data.Body.Rules { if rule.PK == "" { return nil, fmt.Errorf("empty rule hostname") }; out[rule.PK] = rule }
 	return out, nil
 }
 
@@ -582,14 +584,41 @@ func syncProfile(profileID string) ProfileResult {
 		for _, rule := range folderData.Rules {
 			if desired[rule.PK] { continue }
 			desired[rule.PK] = true
-			if !before[rule.PK] && !allRules[rule.PK] { missing = append(missing, rule.PK) }
+			if _, exists := before[rule.PK]; !exists && !allRules[rule.PK] { missing = append(missing, rule.PK) }
 		}
 		fr.Rules, fr.Duplicates, fr.Success = pushRules(profileID, name, folderID, folderData.Group.Action.Do, folderData.Group.Action.Status, missing, allRules)
 		if fr.Success {
 			after, readErr := readFolderRules(profileID, folderID)
-			if readErr != nil { fr.Success = false; log.Printf("Verification failed: %v", readErr) } else {
-				for host := range desired { if !after[host] { fr.Success = false; log.Printf("Missing managed rule: %s", host) } }
-				for host := range after { if !desired[host] { log.Printf("Stale managed rule (retained for safety): %s", host); fr.Success = false } }
+			if readErr != nil {
+				fr.Success = false
+				log.Printf("Verification failed: %v", readErr)
+			} else {
+				// Never prune until every desired rule is present and enabled with the correct action.
+				for host := range desired {
+					rule, ok := after[host]
+					if !ok || rule.Action == nil || *rule.Action != folderData.Group.Action {
+						fr.Success = false
+						log.Printf("Missing or mismatched managed rule: %s", host)
+					}
+				}
+				if fr.Success {
+					for host := range after {
+						if desired[host] { continue }
+						// Control D deletes by profile and hostname, not folder ID.
+						// Only delete exact hostnames observed in the managed folder.
+						resp, err := apiDelete(fmt.Sprintf("%s/%s/rules/%s", APIBase, profileID, url.PathEscape(host)))
+						if err == nil { err = checkMutation(resp) }
+						if err != nil { fr.Success = false; log.Printf("Prune failed for %s: %v", host, err); break }
+					}
+				}
+				if fr.Success {
+					final, err := readFolderRules(profileID, folderID)
+					if err != nil || len(final) != len(desired) { fr.Success = false }
+					for host := range desired {
+						rule, ok := final[host]
+						if !ok || rule.Action == nil || *rule.Action != folderData.Group.Action { fr.Success = false }
+					}
+				}
 			}
 		}
 		if fr.Success { successCount++ }
